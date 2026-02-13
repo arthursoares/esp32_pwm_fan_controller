@@ -1,0 +1,842 @@
+# =============================================================================
+# PWM Fan Controller - ESPHome Configuration
+# =============================================================================
+#
+# This configuration creates a smart PWM fan controller with the following
+# features:
+#   - Temperature-based automatic fan speed control with selectable curves
+#   - Manual override via physical potentiometer
+#   - Remote control and monitoring via Home Assistant
+#   - Real-time RPM monitoring via tachometer
+#   - OLED display showing temperature, speed, and live curve graph
+#   - Configurable temperature thresholds from Home Assistant
+#   - Fan failure detection with LED indicator
+#   - Works standalone (WiFi optional for remote access)
+#
+# Hardware:
+#   - ESP32-C3 SuperMini development board
+#   - DHT11 temperature and humidity sensor
+#   - SSD1306 128x64 OLED display (I2C)
+#   - 4-pin PWM computer fan (12V)
+#   - Potentiometer for manual speed control
+#   - Status LED for failure indication
+#
+# Pin Mapping (ESP32-C3 SuperMini):
+#   GPIO0  - I2C SDA (OLED display)
+#   GPIO1  - Potentiometer (ADC input)
+#   GPIO2  - I2C SCL (OLED display) - strapping pin, OK with I2C
+#   GPIO3  - DHT11 temperature sensor
+#   GPIO5  - Status LED (fan failure indicator)
+#   GPIO6  - PWM output to fan
+#   GPIO10 - Tachometer input from fan
+#
+# =============================================================================
+
+# =============================================================================
+# SUBSTITUTIONS
+# =============================================================================
+# Variables that can be reused throughout the configuration.
+# Makes it easy to change device name in one place.
+
+substitutions:
+  device_name: fan-controller # Used for mDNS hostname
+  friendly_name: "Fan Controller" # Displayed in Home Assistant
+
+# =============================================================================
+# ESPHOME CORE CONFIGURATION
+# =============================================================================
+# Basic device identification and platform settings.
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+# ESP32-C3 board configuration
+# Using Arduino framework for compatibility with existing libraries
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: arduino
+
+# =============================================================================
+# WIFI CONFIGURATION
+# =============================================================================
+# WiFi is optional - device works standalone without it.
+# When connected, enables Home Assistant integration and OTA updates.
+#
+# Credentials are stored in secrets.yaml (not committed to git):
+#   wifi_ssid: "YourNetworkName"
+#   wifi_password: "YourPassword"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Fallback hotspot - creates AP if WiFi connection fails
+  # Connect to this AP to reconfigure WiFi settings
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: "fancontroller123"
+
+# Captive portal - shows configuration page when connected to fallback AP
+captive_portal:
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+# Serial output for debugging. View with: esphome logs fan-controller.yaml
+# Levels: NONE, ERROR, WARN, INFO, DEBUG, VERBOSE, VERY_VERBOSE
+
+logger:
+  level: WARN  # Reduce log noise (DEBUG for troubleshooting)
+
+# =============================================================================
+# HOME ASSISTANT API
+# =============================================================================
+# Enables native Home Assistant integration (auto-discovery).
+# Encryption key should be a random 32-byte base64 string.
+# Generate with: openssl rand -base64 32
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+# =============================================================================
+# OTA (Over-The-Air) UPDATES
+# =============================================================================
+# Allows firmware updates over WiFi without physical connection.
+# After initial USB flash, all updates can be done wirelessly.
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# =============================================================================
+# I2C BUS CONFIGURATION
+# =============================================================================
+# I2C bus for OLED display communication.
+#
+# Note: GPIO2 is a strapping pin on ESP32-C3, but works fine for I2C SCL
+# with the display's pull-up resistor. The warning can be ignored.
+#
+# Using 100kHz for reliability (400kHz is faster but can cause issues
+# with longer wires or noisy environments).
+
+i2c:
+  sda: GPIO0 # I2C data line
+  scl: GPIO2 # I2C clock line
+  frequency: 100kHz # Standard mode (100kHz) for reliability
+  scan: true # Log discovered I2C devices on boot
+
+# =============================================================================
+# GLOBAL VARIABLES
+# =============================================================================
+# Variables that persist in memory (not across reboots unless restore_value: true).
+# Used to track state between different components.
+
+globals:
+  # Operating mode tracker
+  # 0 = Auto (temperature-based control)
+  # 1 = Manual via potentiometer
+  # 2 = Manual via Home Assistant
+  - id: operating_mode
+    type: int
+    restore_value: no # Always start in Auto mode
+    initial_value: "0"
+
+  # Current calculated fan speed (0-100%)
+  # Updated by the fan speed calculation script
+  - id: calculated_fan_speed
+    type: float
+    restore_value: no
+    initial_value: "0.0"
+
+# =============================================================================
+# NUMBER ENTITIES (Home Assistant Sliders)
+# =============================================================================
+# These create adjustable sliders in Home Assistant for configuring
+# the fan controller parameters. Values persist across reboots.
+
+number:
+  # ---------------------------------------------------------------------------
+  # Fan Start Temperature
+  # ---------------------------------------------------------------------------
+  # Temperature threshold at which the fan starts spinning.
+  # Below this temperature, the fan is off.
+  - platform: template
+    name: "Fan Start Temperature"
+    id: temp_fan_start
+    unit_of_measurement: "°C"
+    min_value: 15 # Minimum configurable temperature
+    max_value: 40 # Maximum (should be less than full speed temp)
+    step: 0.5 # Adjustment increment
+    initial_value: 20 # Default: 20°C
+    restore_value: true # Remember setting across reboots
+    optimistic: true # Update immediately without confirmation
+    icon: "mdi:thermometer-low"
+
+  # ---------------------------------------------------------------------------
+  # Fan Full Speed Temperature
+  # ---------------------------------------------------------------------------
+  # Temperature at which the fan reaches 100% speed.
+  # Above this temperature, fan stays at maximum.
+  - platform: template
+    name: "Fan Full Speed Temperature"
+    id: temp_fan_full
+    unit_of_measurement: "°C"
+    min_value: 20
+    max_value: 50
+    step: 0.5
+    initial_value: 28 # Default: 28°C
+    restore_value: true
+    optimistic: true
+    icon: "mdi:thermometer-high"
+
+  # ---------------------------------------------------------------------------
+  # Minimum Fan Speed
+  # ---------------------------------------------------------------------------
+  # The lowest speed the fan will run at when it's on.
+  # Prevents the fan from stalling at very low PWM values.
+  # Set to 0 if your fan can reliably start from stopped.
+  - platform: template
+    name: "Minimum Fan Speed"
+    id: min_fan_speed
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 50
+    step: 5
+    initial_value: 30 # Default: 30% minimum
+    restore_value: true
+    optimistic: true
+    icon: "mdi:fan-chevron-down"
+
+  # ---------------------------------------------------------------------------
+  # Manual Speed (Home Assistant Control)
+  # ---------------------------------------------------------------------------
+  # When in "Manual (HA)" mode, this slider directly controls fan speed.
+  # Provides remote manual control without physical potentiometer.
+  - platform: template
+    name: "Manual Speed"
+    id: ha_manual_speed
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 0
+    restore_value: true
+    optimistic: true
+    icon: "mdi:fan"
+
+  # ---------------------------------------------------------------------------
+  # Pulses Per Revolution
+  # ---------------------------------------------------------------------------
+  # Number of tachometer pulses the fan outputs per revolution.
+  # Most PC fans: 2, some server/industrial fans: 4
+  # Adjust if RPM reading doesn't match expected values.
+  - platform: template
+    name: "Pulses Per Revolution"
+    id: pulses_per_rev
+    unit_of_measurement: "pulses"
+    min_value: 1
+    max_value: 8
+    step: 1
+    initial_value: 2 # Default: 2 pulses (most common)
+    restore_value: true
+    optimistic: true
+    icon: "mdi:pulse"
+
+# =============================================================================
+# SELECT ENTITIES (Home Assistant Dropdowns)
+# =============================================================================
+# Dropdown menus in Home Assistant for selecting modes and options.
+
+select:
+  # ---------------------------------------------------------------------------
+  # Control Mode Selector
+  # ---------------------------------------------------------------------------
+  # Switches between automatic and manual fan control modes.
+  #
+  # Modes:
+  #   Auto        - Fan speed based on temperature using selected curve
+  #   Manual (Pot) - Physical potentiometer controls speed (auto-detected)
+  #   Manual (HA)  - Home Assistant slider controls speed
+  - platform: template
+    name: "Control Mode"
+    id: control_mode
+    options:
+      - "Auto"
+      - "Manual (Pot)"
+      - "Manual (HA)"
+    initial_option: "Auto"
+    restore_value: true
+    optimistic: true
+    icon: "mdi:cog"
+    # Update global variable when mode changes
+    on_value:
+      then:
+        - lambda: |-
+            // Map selection to operating_mode integer
+            if (x == "Auto") {
+              id(operating_mode) = 0;
+            } else if (x == "Manual (Pot)") {
+              id(operating_mode) = 1;
+            } else {
+              id(operating_mode) = 2;  // Manual (HA)
+            }
+
+  # ---------------------------------------------------------------------------
+  # Speed Curve Selector
+  # ---------------------------------------------------------------------------
+  # Selects the mathematical curve used for temperature-to-speed mapping.
+  #
+  # Curves (where t = normalized temperature 0-1):
+  #   Linear     - t        - Constant rate of change
+  #   Quadratic  - t²       - Slow start, aggressive at high temps (quieter)
+  #   Square Root - √t      - Fast response, then gradual
+  #   S-Curve    - 3t²-2t³  - Smooth transitions at both ends
+  - platform: template
+    name: "Speed Curve"
+    id: speed_curve
+    options:
+      - "Linear"
+      - "Quadratic"
+      - "Square Root"
+      - "S-Curve"
+    initial_option: "Quadratic" # Default: quieter at low temps
+    restore_value: true
+    optimistic: true
+    icon: "mdi:chart-bell-curve-cumulative"
+
+# =============================================================================
+# PWM OUTPUT CONFIGURATION
+# =============================================================================
+# Configures the PWM signal output for controlling the fan.
+#
+# 4-pin PC fans expect a 25kHz PWM signal on the control wire.
+# The duty cycle (0-100%) determines the fan speed.
+
+output:
+  - platform: ledc # ESP32's LED Control peripheral (for PWM)
+    pin: GPIO6 # PWM output pin
+    id: fan_pwm_output
+    frequency: 25000Hz # 25kHz - Intel spec for 4-pin fans
+
+# =============================================================================
+# FAN COMPONENT
+# =============================================================================
+# ESPHome's fan component provides a standard interface for fan control.
+# Integrates with Home Assistant's fan entity with speed control.
+
+fan:
+  - platform: speed
+    name: "PWM Fan"
+    id: pwm_fan
+    output: fan_pwm_output
+    speed_count: 100 # 100 speed steps (0-100%)
+
+# =============================================================================
+# SENSORS
+# =============================================================================
+# All sensor inputs: temperature, humidity, RPM, potentiometer, etc.
+
+sensor:
+  # ---------------------------------------------------------------------------
+  # DHT11 Temperature & Humidity Sensor
+  # ---------------------------------------------------------------------------
+  # Reads ambient temperature and humidity.
+  # Temperature triggers fan speed recalculation on each update.
+  - platform: dht
+    pin: GPIO3
+    model: DHT11
+    temperature:
+      name: "Temperature"
+      id: current_temperature
+      unit_of_measurement: "°C"
+      accuracy_decimals: 1
+      filters:
+        - filter_out: nan # Ignore failed readings
+      # Trigger fan speed update whenever temperature changes
+      on_value:
+        then:
+          - script.execute: update_fan_speed
+    humidity:
+      name: "Humidity"
+      id: current_humidity
+      unit_of_measurement: "%"
+      accuracy_decimals: 0
+      filters:
+        - filter_out: nan
+    update_interval: 2s # DHT11 minimum is ~2 seconds
+
+  # ---------------------------------------------------------------------------
+  # Tachometer (Fan RPM)
+  # ---------------------------------------------------------------------------
+  # Measures fan speed using the tachometer signal from the fan.
+  #
+  # Most 4-pin fans output 2 pulses per revolution on the tach wire.
+  # We use pulse_meter instead of pulse_counter because:
+  #   - pulse_meter measures time between pulses (better noise rejection)
+  #   - pulse_counter uses hardware PCNT (limited to 13µs filter)
+  #
+  # Filter chain:
+  #   1. internal_filter: 5ms - Ignore noise pulses closer than 5ms apart
+  #   2. multiply: 0.5 - Convert pulses/min to RPM (2 pulses per revolution)
+  #   3. clamp: 0-5000 - Reject unrealistic values
+  #   4. sliding_window_moving_average - Smooth readings
+  #   5. delta: 50 - Only report changes > 50 RPM
+  #   6. throttle: 1s - Max one update per second
+  - platform: pulse_meter
+    pin:
+      number: GPIO10
+      mode:
+        input: true
+        pullup: true # Use internal pull-up resistor
+    name: "Fan RPM"
+    id: fan_rpm
+    unit_of_measurement: "RPM"
+    accuracy_decimals: 0
+    internal_filter: 5ms
+    timeout: 1s
+    filters:
+      # Divide by configurable pulses per revolution
+      - lambda: |-
+          float ppr = id(pulses_per_rev).state;
+          if (ppr < 1) ppr = 2;
+          return x / ppr;
+
+  # ---------------------------------------------------------------------------
+  # Potentiometer (Manual Speed Control)
+  # ---------------------------------------------------------------------------
+  # Analog input from potentiometer for manual speed override.
+  #
+  # Behavior:
+  #   - When pot is turned above threshold, switches to Manual (Pot) mode
+  #   - Pot position maps directly to fan speed (0-100%)
+  #   - When pot returns to zero, switches back to Auto mode
+  #   - If already in Manual (HA) mode, pot is ignored
+  - platform: adc
+    pin: GPIO1
+    name: "Potentiometer"
+    id: potentiometer
+    update_interval: 500ms
+    attenuation: 12db # Full 0-3.3V range (ESP32-C3)
+    filters:
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 3
+      - delta: 0.05 # Only report changes > 0.05V (reduces noise)
+    on_value:
+      then:
+        - lambda: |-
+            // Threshold voltage - below this, pot is considered "off"
+            float threshold = 0.16;
+            // Max pot voltage (adjust if your pot doesn't reach 3.3V)
+            float pot_max = 3.0;
+
+            // Check if pot is above threshold and not in HA manual mode
+            if (x > threshold && id(control_mode).current_option() != "Manual (HA)") {
+              // Switch to pot control if not already
+              if (id(control_mode).current_option() != "Manual (Pot)") {
+                auto call = id(control_mode).make_call();
+                call.set_option("Manual (Pot)");
+                call.perform();
+              }
+
+              // Map pot voltage to 0-100% speed
+              // Range: threshold (0%) to pot_max (100%)
+              float pot_speed = (x - threshold) / (pot_max - threshold) * 100.0;
+              if (pot_speed < 0) pot_speed = 0;
+              if (pot_speed > 100) pot_speed = 100;
+              id(calculated_fan_speed) = pot_speed;
+
+              // Apply speed to fan
+              auto fan_call = id(pwm_fan).turn_on();
+              fan_call.set_speed(pot_speed);
+              fan_call.perform();
+
+            } else if (x <= threshold && id(control_mode).current_option() == "Manual (Pot)") {
+              // Pot returned to zero - switch back to Auto mode
+              auto call = id(control_mode).make_call();
+              call.set_option("Auto");
+              call.perform();
+            }
+
+  # ---------------------------------------------------------------------------
+  # WiFi Signal Strength
+  # ---------------------------------------------------------------------------
+  # Reports WiFi signal strength to Home Assistant for diagnostics.
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 300s  # Every 5 min is enough
+
+  # ---------------------------------------------------------------------------
+  # Uptime Sensor
+  # ---------------------------------------------------------------------------
+  # Tracks how long the device has been running.
+  # Used by fan failure detection to wait for startup stabilization.
+  - platform: uptime
+    name: "Uptime"
+    id: uptime_sensor
+    update_interval: 60s
+
+  # ---------------------------------------------------------------------------
+  # Fan Speed Percentage (Template)
+  # ---------------------------------------------------------------------------
+  # Exposes the calculated fan speed as a sensor in Home Assistant.
+  - platform: template
+    name: "Fan Speed"
+    id: fan_speed_percent
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    lambda: |-
+      return id(calculated_fan_speed);
+    update_interval: 2s
+
+# =============================================================================
+# BINARY SENSORS
+# =============================================================================
+# On/off state sensors for conditions and status.
+
+binary_sensor:
+  # ---------------------------------------------------------------------------
+  # Fan Failure Detection
+  # ---------------------------------------------------------------------------
+  # Detects if the fan has stopped spinning when it should be running.
+  #
+  # Conditions for failure:
+  #   - Fan speed setting > 20%
+  #   - Actual RPM < 500
+  #   - Device has been running > 10 seconds (startup stabilization)
+  #   - RPM sensor has valid readings (not NaN)
+  #
+  # When failure is detected:
+  #   - Status LED turns on
+  #   - "Fan Failure" binary sensor turns on in Home Assistant
+  - platform: template
+    name: "Fan Failure"
+    id: fan_failure
+    device_class: problem # Shows as "Problem" in Home Assistant
+    lambda: |-
+      // Wait for valid RPM readings
+      if (isnan(id(fan_rpm).state)) {
+        return false;  // No reading yet, don't flag failure
+      }
+
+      // Wait for startup stabilization (10 seconds)
+      if (id(uptime_sensor).state < 10) {
+        return false;
+      }
+
+      // Check for failure: commanded speed > 20% but RPM < 500
+      if (id(calculated_fan_speed) > 20 && id(fan_rpm).state < 500) {
+        return true;   // Fan failure detected!
+      }
+      return false;
+
+    # Control status LED based on failure state
+    on_state:
+      then:
+        - if:
+            condition:
+              binary_sensor.is_on: fan_failure
+            then:
+              - light.turn_on: fan_status_led
+            else:
+              - light.turn_off: fan_status_led
+
+  # ---------------------------------------------------------------------------
+  # Manual Mode Indicator
+  # ---------------------------------------------------------------------------
+  # Simple on/off sensor showing if manual mode is active.
+  - platform: template
+    name: "Manual Mode Active"
+    lambda: |-
+      return id(operating_mode) != 0;  // True if not in Auto mode
+
+# =============================================================================
+# STATUS LED
+# =============================================================================
+# LED indicator for fan failure. Turns on when fan failure is detected.
+
+light:
+  - platform: status_led
+    name: "Status LED"
+    id: fan_status_led
+    pin: GPIO5
+
+# =============================================================================
+# TEXT SENSORS
+# =============================================================================
+# Text-based sensors for status and diagnostic information.
+
+text_sensor:
+  # Current operating mode as human-readable text
+  - platform: template
+    name: "Operating Mode"
+    lambda: |-
+      if (id(operating_mode) == 0) return {"Auto"};
+      if (id(operating_mode) == 1) return {"Manual (Pot)"};
+      return {"Manual (HA)"};
+    update_interval: 5s  # Doesn't change often
+
+  # Network information
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+    mac_address:
+      name: "MAC Address"
+
+# =============================================================================
+# SCRIPTS
+# =============================================================================
+# Reusable automation scripts.
+
+script:
+  # ---------------------------------------------------------------------------
+  # Fan Speed Calculation Script
+  # ---------------------------------------------------------------------------
+  # Main control algorithm that calculates fan speed based on temperature.
+  #
+  # Algorithm:
+  #   1. Skip if in manual mode (potentiometer or HA controls speed)
+  #   2. If temp < start_temp: fan off
+  #   3. If temp >= full_temp: fan at 100%
+  #   4. Otherwise: apply selected curve to calculate speed
+  #
+  # Curve math:
+  #   - Normalize temperature to 0-1 range: t = (temp - start) / (full - start)
+  #   - Apply curve function to get curved_t
+  #   - Scale to speed range: speed = min_speed + curved_t * (100 - min_speed)
+  - id: update_fan_speed
+    then:
+      - lambda: |-
+          // Skip calculation if in manual mode
+          if (id(operating_mode) != 0) {
+            return;
+          }
+
+          // Get current values
+          float temp = id(current_temperature).state;
+          float start_temp = id(temp_fan_start).state;
+          float full_temp = id(temp_fan_full).state;
+          float min_speed = id(min_fan_speed).state;
+
+          float speed = 0;
+
+          if (temp < start_temp) {
+            // Below start threshold - fan off
+            speed = 0;
+          } else if (temp >= full_temp) {
+            // Above full speed threshold - maximum speed
+            speed = 100;
+          } else {
+            // Calculate normalized temperature position (0.0 to 1.0)
+            // t=0 at start_temp, t=1 at full_temp
+            float t = (temp - start_temp) / (full_temp - start_temp);
+
+            // Get selected curve type
+            std::string curve = id(speed_curve).state;
+            float curved_t = t;
+
+            // Apply curve transformation
+            if (curve == "Quadratic") {
+              // Quadratic: t² - slow start, fast end
+              // Keeps fan quieter at lower temperatures
+              curved_t = t * t;
+            } else if (curve == "Square Root") {
+              // Square root: √t - fast start, slow end
+              // Quick initial response, then gradual increase
+              curved_t = sqrt(t);
+            } else if (curve == "S-Curve") {
+              // Smoothstep: 3t² - 2t³ - smooth transitions at both ends
+              // No sudden changes at start or end of range
+              curved_t = t * t * (3.0 - 2.0 * t);
+            }
+            // Linear: curved_t = t (no transformation needed)
+
+            // Scale curved value to speed range
+            // Maps 0-1 to min_speed-100
+            speed = min_speed + curved_t * (100 - min_speed);
+          }
+
+          // Store calculated speed
+          id(calculated_fan_speed) = speed;
+
+          // Apply speed to fan
+          if (speed > 0) {
+            auto call = id(pwm_fan).turn_on();
+            call.set_speed(speed);
+            call.perform();
+          } else {
+            auto call = id(pwm_fan).turn_off();
+            call.perform();
+          }
+
+# =============================================================================
+# FONTS (for OLED display)
+# =============================================================================
+# Google Fonts downloaded at compile time.
+# Using Roboto font family in multiple sizes.
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 10
+
+  - file: "gfonts://Roboto@700"
+    id: font_large
+    size: 18
+
+# =============================================================================
+# OLED DISPLAY
+# =============================================================================
+# SSD1306 128x64 pixel OLED display via I2C.
+#
+# Display layout:
+#   ┌─────────────────────────────────┐
+#   │ 23.8°C          │      ╭──────│  <- Temperature + curve graph
+#   │ 38% RH          │    ╭─╯      │  <- Humidity
+#   │ 35%             │  ╭─╯    ●   │  <- Fan speed % + current position
+#   │ 3200 rpm        │╭─╯          │  <- RPM
+#   │ AUTO            │─────────────│  <- Status
+#   │                 │20        28 │  <- Temp range labels
+#   └─────────────────────────────────┘
+#     Left: Info        Right: Graph
+
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 128x64"
+    address: 0x3C # Standard I2C address for SSD1306
+    update_interval: 1s  # Once per second is enough
+    lambda: |-
+      // =====================================================================
+      // GATHER ALL VALUES
+      // =====================================================================
+      float temp = id(current_temperature).state;
+      float humidity = id(current_humidity).state;
+      float speed = id(calculated_fan_speed);
+      float rpm = id(fan_rpm).state;
+      float start_temp = id(temp_fan_start).state;
+      float full_temp = id(temp_fan_full).state;
+      float min_speed = id(min_fan_speed).state;
+      std::string curve = id(speed_curve).state;
+
+      // =====================================================================
+      // LEFT SIDE: Information Display
+      // =====================================================================
+
+      // Temperature - large font at top
+      if (!isnan(temp)) {
+        it.printf(0, 0, id(font_large), "%.1f°C", temp);
+      }
+
+      // Humidity - below temperature
+      // if (!isnan(humidity)) {
+      //   it.printf(0, 20, id(font_small), "%.0f%% RH", humidity);
+      // }
+
+      // Fan speed percentage
+      // # it.printf(0, 32, id(font_small), "%.0f%%", speed);
+      it.printf(0, 20, id(font_small), "%.0f%%", speed);
+
+      // RPM reading
+      if (!isnan(rpm)) {
+      //  # it.printf(0, 44, id(font_small), "%.0f rpm", rpm);
+        it.printf(0, 32, id(font_small), "%.0f rpm", rpm);
+      }
+
+      // Status indicator (bottom left)
+      // Shows: FAIL / POT / HA / AUTO
+      // it.print(0, 56, id(font_small),
+      it.print(0, 44, id(font_small),
+        id(fan_failure).state ? "FAIL" :
+        id(operating_mode) == 1 ? "POT" :
+        id(operating_mode) == 2 ? "HA" : "AUTO");
+
+      // =====================================================================
+      // RIGHT SIDE: Curve Graph
+      // =====================================================================
+      // Graph dimensions and position
+      int gx = 70;    // Graph left edge X
+      int gy = 2;     // Graph top edge Y
+      int gw = 56;    // Graph width in pixels
+      int gh = 50;    // Graph height in pixels
+
+      // Draw axes
+      it.line(gx, gy + gh, gx + gw, gy + gh);  // X axis (temperature)
+      it.line(gx, gy, gx, gy + gh);             // Y axis (speed)
+
+      // Draw the speed curve
+      for (int i = 0; i < gw; i++) {
+        // Map pixel X position to normalized temperature (0 to 1)
+        float t = (float)i / (float)(gw - 1);
+
+        // Apply the selected curve transformation
+        float curved_t = t;
+        if (curve == "Quadratic") {
+          curved_t = t * t;                     // t²
+        } else if (curve == "Square Root") {
+          curved_t = sqrt(t);                   // √t
+        } else if (curve == "S-Curve") {
+          curved_t = t * t * (3.0 - 2.0 * t);   // 3t² - 2t³ (smoothstep)
+        }
+        // Linear: no transformation
+
+        // Map curved value to speed percentage (min_speed to 100)
+        float pct = (min_speed + curved_t * (100 - min_speed)) / 100.0;
+
+        // Convert to pixel Y coordinate (inverted: 0 = top of screen)
+        int py = gy + gh - (int)(pct * gh);
+
+        // Draw single pixel of the curve
+        it.draw_pixel_at(gx + i, py);
+      }
+
+      // Draw current position marker (filled circle)
+      // Only shown when temperature is within the control range
+      if (!isnan(temp) && temp >= start_temp && temp <= full_temp) {
+        // Calculate X position based on temperature
+        float t = (temp - start_temp) / (full_temp - start_temp);
+        int marker_x = gx + (int)(t * (gw - 1));
+
+        // Calculate Y position based on current speed
+        int marker_y = gy + gh - (int)((speed / 100.0) * gh);
+
+        // Draw filled circle at current position
+        it.filled_circle(marker_x, marker_y, 3);
+      }
+
+      // Temperature range labels below X axis
+      it.printf(gx, gy + gh + 2, id(font_small), "%.0f", start_temp);
+      it.printf(gx + gw - 12, gy + gh + 2, id(font_small), "%.0f", full_temp);
+
+# =============================================================================
+# INTERVAL (Periodic Tasks)
+# =============================================================================
+# Actions that run on a fixed schedule.
+
+interval:
+  # ---------------------------------------------------------------------------
+  # Home Assistant Manual Mode Handler
+  # ---------------------------------------------------------------------------
+  # When in Manual (HA) mode, applies the speed from the HA slider.
+  # Runs every second to pick up slider changes.
+  - interval: 2s
+    then:
+      - lambda: |-
+          // Only active in Manual (HA) mode
+          if (id(operating_mode) == 2) {
+            // Get speed from Home Assistant slider
+            float speed = id(ha_manual_speed).state;
+            id(calculated_fan_speed) = speed;
+
+            // Apply to fan
+            if (speed > 0) {
+              auto call = id(pwm_fan).turn_on();
+              call.set_speed(speed);
+              call.perform();
+            } else {
+              auto call = id(pwm_fan).turn_off();
+              call.perform();
+            }
+          }
