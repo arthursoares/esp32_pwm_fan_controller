@@ -730,24 +730,16 @@ display:
         it.printf(0, 0, id(font_large), "%.1f°C", temp);
       }
 
-      // Humidity - below temperature
-      // if (!isnan(humidity)) {
-      //   it.printf(0, 20, id(font_small), "%.0f%% RH", humidity);
-      // }
-
       // Fan speed percentage
-      // # it.printf(0, 32, id(font_small), "%.0f%%", speed);
       it.printf(0, 20, id(font_small), "%.0f%%", speed);
 
       // RPM reading
       if (!isnan(rpm)) {
-      //  # it.printf(0, 44, id(font_small), "%.0f rpm", rpm);
         it.printf(0, 32, id(font_small), "%.0f rpm", rpm);
       }
 
       // Status indicator (bottom left)
       // Shows: FAIL / POT / HA / AUTO
-      // it.print(0, 56, id(font_small),
       it.print(0, 44, id(font_small),
         id(fan_failure).state ? "FAIL" :
         id(operating_mode) == 1 ? "POT" :

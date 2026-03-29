@@ -1,6 +1,6 @@
 # ESP32 PWM Fan Controller
 
-A smart PWM fan controller using ESP32-C3 SuperMini with temperature-based automatic control, manual override, OLED display, and Home Assistant integration.
+A smart PWM fan controller using ESP32-C3 SuperMini with temperature-based automatic control, manual override, OLED display, and Home Assistant integration via ESPHome.
 
 ## Features
 
@@ -66,32 +66,18 @@ A smart PWM fan controller using ESP32-C3 SuperMini with temperature-based autom
 | Green | Tachometer | GPIO10 + pull-up |
 | Blue | PWM Control | GPIO6 |
 
-## Software
-
-Two implementations are provided:
-
-### ESPHome (Recommended)
-
-Located in `esphome/` directory. Provides Home Assistant integration and OTA updates.
+## Getting Started
 
 ```bash
 cd esphome
-# Edit secrets.yaml with your WiFi credentials
+cp secrets.yaml.example secrets.yaml
+# Edit secrets.yaml with your WiFi credentials and API keys
 esphome run fan-controller.yaml
-```
-
-### Arduino/PlatformIO
-
-Located in `ESP32 PWM Fan Control/` directory. Standalone operation without WiFi.
-
-```bash
-cd "ESP32 PWM Fan Control"
-pio run --target upload
 ```
 
 ## Home Assistant Configuration
 
-The ESPHome version exposes these entities:
+The ESPHome firmware exposes these entities:
 
 ### Sensors
 - **Temperature** - Current ambient temperature (°C)
@@ -148,6 +134,10 @@ Speed%
 - **Left side**: Temperature, fan speed %, RPM, status
 - **Right side**: Live curve graph with current position marker
 
+## PCB
+
+KiCad schematic and PCB layout files are in the `PCB/` directory.
+
 ## Troubleshooting
 
 ### RPM reads 0 or erratic values
@@ -179,4 +169,4 @@ MIT License - feel free to use and modify.
 ## Credits
 
 - Original concept inspired by DroneBot Workshop
-- Built with [ESPHome](https://esphome.io/) and [PlatformIO](https://platformio.org/)
+- Built with [ESPHome](https://esphome.io/)
