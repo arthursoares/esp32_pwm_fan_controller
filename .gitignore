@@ -4,8 +4,10 @@ esphome/secrets.yaml
 # ESPHome build artifacts
 esphome/.esphome/
 
-# KiCad / PCB (WIP - tracked on pcb branch)
-PCB/
+# KiCad generated/local files
+PCB/fp-info-cache
+PCB/*-backups/
+PCB/*.kicad_prl
 
 # macOS
 .DS_Store
